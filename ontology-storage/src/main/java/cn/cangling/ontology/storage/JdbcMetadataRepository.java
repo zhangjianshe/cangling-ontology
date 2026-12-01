@@ -32,12 +32,6 @@ public final class JdbcMetadataRepository implements MetadataRepository {
             rs.getObject("id", UUID.class), rs.getString("api_name"), rs.getString("display_name"),
             rs.getTimestamp("created_at").toInstant());
 
-    public OntologyDefinition createOntology(String apiName, String displayName) {
-        try {
-            return jdbc.queryForObject("INSERT INTO ontology_catalog(id, api_name, display_name) VALUES (?, ?, ?) RETURNING *",
-                    ontologyMapper, UUID.randomUUID(), apiName, displayName);
-        } catch (DuplicateKeyException ex) { throw new MetadataException(CONFLICT, "Ontology apiName already exists"); }
-    }
     public Optional<OntologyDefinition> findOntology(UUID id) {
         return jdbc.query("SELECT * FROM ontology_catalog WHERE id = ?", ontologyMapper, id).stream().findFirst();
     }
@@ -150,6 +144,82 @@ public final class JdbcMetadataRepository implements MetadataRepository {
     private List<PropertyDefinition> properties(ResultSet rs) throws SQLException {
         try { return json.readValue(rs.getString("properties"), new TypeReference<List<PropertyDefinition>>() {}); }
         catch (Exception ex) { throw new SQLException("Cannot decode stored property definitions", ex); }
+    }
+    private static final String CURRENT_LINKS="""
+        SELECT t.id,t.ontology_id,t.api_name,t.created_at,v.display_name,v.description,v.source_object_type_id,
+        v.source_version,v.target_object_type_id,v.target_version,v.cardinality,v.version,v.status,v.revision
+        FROM ontology_link_type t JOIN LATERAL (
+          SELECT * FROM ontology_link_type_version WHERE link_type_id=t.id
+          ORDER BY (status='PUBLISHED') DESC,version DESC LIMIT 1
+        ) v ON true
+        """;
+    public LinkTypeDefinition createLinkType(UUID ontologyId,String apiName,String displayName,String description,
+            UUID sourceId,int sourceVersion,UUID targetId,int targetVersion,LinkCardinality cardinality){
+        return createLink(ontologyId,apiName,displayName,description,sourceId,sourceVersion,targetId,targetVersion,cardinality,true);
+    }
+    public LinkTypeDefinition createLinkTypeDraft(UUID ontologyId,String apiName,String displayName,String description,
+            UUID sourceId,int sourceVersion,UUID targetId,int targetVersion,LinkCardinality cardinality){
+        return createLink(ontologyId,apiName,displayName,description,sourceId,sourceVersion,targetId,targetVersion,cardinality,false);
+    }
+    private LinkTypeDefinition createLink(UUID ontologyId,String apiName,String displayName,String description,
+            UUID sourceId,int sourceVersion,UUID targetId,int targetVersion,LinkCardinality cardinality,boolean published){
+        try{return transactions.execute(status->{
+            UUID id=UUID.randomUUID();
+            jdbc.update("""
+                INSERT INTO ontology_link_type(id,ontology_id,api_name,display_name,description,source_object_type_id,
+                  source_version,target_object_type_id,target_version,cardinality) VALUES (?,?,?,?,?,?,?,?,?,?)
+                """,id,ontologyId,apiName,displayName,description,sourceId,sourceVersion,targetId,targetVersion,cardinality.name());
+            jdbc.update("""
+                INSERT INTO ontology_link_type_version(ontology_id,link_type_id,version,status,display_name,description,
+                  source_object_type_id,source_version,target_object_type_id,target_version,cardinality,published_at)
+                VALUES (?,?,1,?,?,?,?,?,?,?,?,CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE NULL END)
+                """,ontologyId,id,published?"PUBLISHED":"DRAFT",displayName,description,sourceId,sourceVersion,targetId,targetVersion,cardinality.name(),published);
+            return findLinkType(ontologyId,id).orElseThrow();
+        });}catch(DuplicateKeyException ex){throw conflict("Link type apiName already exists in this ontology");}
+    }
+    public Optional<LinkTypeDefinition> findLinkType(UUID ontologyId,UUID id){return jdbc.query(CURRENT_LINKS+" WHERE t.ontology_id=? AND t.id=?",this::linkType,ontologyId,id).stream().findFirst();}
+    public List<LinkTypeDefinition> listLinkTypes(UUID ontologyId,int limit,int offset){return jdbc.query(CURRENT_LINKS+" WHERE t.ontology_id=? ORDER BY t.api_name,t.id LIMIT ? OFFSET ?",this::linkType,ontologyId,limit,offset);}
+    public Optional<LinkTypeVersion> findLinkVersion(UUID ontologyId,UUID id,int version){return jdbc.query("SELECT * FROM ontology_link_type_version WHERE ontology_id=? AND link_type_id=? AND version=?",this::linkVersion,ontologyId,id,version).stream().findFirst();}
+    public Optional<LinkTypeVersion> findLatestPublishedLinkVersion(UUID ontologyId,UUID id){return jdbc.query("SELECT * FROM ontology_link_type_version WHERE ontology_id=? AND link_type_id=? AND status='PUBLISHED' ORDER BY version DESC LIMIT 1",this::linkVersion,ontologyId,id).stream().findFirst();}
+    public List<LinkTypeVersion> listLinkVersions(UUID ontologyId,UUID id,int limit,int offset){return jdbc.query("SELECT * FROM ontology_link_type_version WHERE ontology_id=? AND link_type_id=? ORDER BY version DESC LIMIT ? OFFSET ?",this::linkVersion,ontologyId,id,limit,offset);}
+    private <T> T lockedLink(UUID ontologyId,UUID id,Supplier<T> work){return transactions.execute(status->{
+        if(jdbc.queryForList("SELECT id FROM ontology_link_type WHERE ontology_id=? AND id=? FOR UPDATE",ontologyId,id).isEmpty())throw new MetadataException(NOT_FOUND,"Link type not found");return work.get();
+    });}
+    private LinkTypeVersion requireLinkDraft(UUID ontology,UUID id,int version,long revision){
+        var current=findLinkVersion(ontology,id,version).orElseThrow(()->new MetadataException(NOT_FOUND,"Link version not found"));
+        if(current.status()!=VersionStatus.DRAFT||current.revision()!=revision)throw conflict("Draft state or revision has changed");return current;
+    }
+    public LinkTypeVersion createLinkDraft(UUID ontology,UUID id,int expectedPublishedVersion){return lockedLink(ontology,id,()->{
+        var previous=findLatestPublishedLinkVersion(ontology,id).orElseThrow(()->conflict("Publish the initial draft first"));
+        if(previous.version()!=expectedPublishedVersion)throw conflict("Published version has changed");
+        if(jdbc.queryForObject("SELECT count(*) FROM ontology_link_type_version WHERE link_type_id=? AND status='DRAFT'",Integer.class,id)>0)throw conflict("A draft already exists");
+        jdbc.update("""
+            INSERT INTO ontology_link_type_version(ontology_id,link_type_id,version,status,display_name,description,source_object_type_id,source_version,target_object_type_id,target_version,cardinality)
+            VALUES (?,?,?,'DRAFT',?,?,?,?,?,?,?)
+            """,ontology,id,previous.version()+1,previous.displayName(),previous.description(),previous.sourceObjectTypeId(),previous.sourceVersion(),previous.targetObjectTypeId(),previous.targetVersion(),previous.cardinality().name());
+        return findLinkVersion(ontology,id,previous.version()+1).orElseThrow();
+    });}
+    public LinkTypeVersion updateLinkDraft(UUID ontology,UUID id,int version,long revision,String name,String description,
+            UUID source,int sourceVersion,UUID target,int targetVersion,LinkCardinality cardinality){return lockedLink(ontology,id,()->{
+        requireLinkDraft(ontology,id,version,revision);
+        jdbc.update("""
+            UPDATE ontology_link_type_version SET display_name=?,description=?,source_object_type_id=?,source_version=?,
+              target_object_type_id=?,target_version=?,cardinality=?,revision=revision+1 WHERE link_type_id=? AND version=?
+            """,name,description,source,sourceVersion,target,targetVersion,cardinality.name(),id,version);
+        return findLinkVersion(ontology,id,version).orElseThrow();
+    });}
+    public LinkTypeVersion publishLinkVersion(UUID ontology,UUID id,int version,long revision,int expectedPreviousPublishedVersion){return lockedLink(ontology,id,()->{
+        requireLinkDraft(ontology,id,version,revision);
+        if(findLatestPublishedLinkVersion(ontology,id).map(LinkTypeVersion::version).orElse(0)!=expectedPreviousPublishedVersion)throw conflict("Published version has changed; validate again");
+        jdbc.update("UPDATE ontology_link_type_version SET status='PUBLISHED',published_at=CURRENT_TIMESTAMP,revision=revision+1 WHERE link_type_id=? AND version=?",id,version);
+        return findLinkVersion(ontology,id,version).orElseThrow();
+    });}
+    private LinkTypeVersion linkVersion(ResultSet rs,int row) throws SQLException {
+        var published=rs.getTimestamp("published_at");
+        return new LinkTypeVersion(rs.getObject("link_type_id",UUID.class),rs.getInt("version"),VersionStatus.valueOf(rs.getString("status")),rs.getLong("revision"),rs.getString("display_name"),rs.getString("description"),rs.getObject("source_object_type_id",UUID.class),rs.getInt("source_version"),rs.getObject("target_object_type_id",UUID.class),rs.getInt("target_version"),LinkCardinality.valueOf(rs.getString("cardinality")),rs.getTimestamp("created_at").toInstant(),published==null?null:published.toInstant());
+    }
+    private LinkTypeDefinition linkType(ResultSet rs,int row) throws SQLException {
+        return new LinkTypeDefinition(rs.getObject("id",UUID.class),rs.getObject("ontology_id",UUID.class),rs.getString("api_name"),rs.getString("display_name"),rs.getString("description"),rs.getObject("source_object_type_id",UUID.class),rs.getInt("source_version"),rs.getObject("target_object_type_id",UUID.class),rs.getInt("target_version"),LinkCardinality.valueOf(rs.getString("cardinality")),rs.getTimestamp("created_at").toInstant(),rs.getInt("version"),VersionStatus.valueOf(rs.getString("status")),rs.getLong("revision"));
     }
     private ObjectTypeDefinition objectType(ResultSet rs, int row) throws SQLException {
         return new ObjectTypeDefinition(rs.getObject("id", UUID.class), rs.getObject("ontology_id", UUID.class),

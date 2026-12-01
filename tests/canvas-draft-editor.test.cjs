@@ -1,0 +1,9 @@
+const {test}=require('node:test');const assert=require('node:assert/strict');const vm=require('node:vm');const fs=require('node:fs');
+const source=fs.readFileSync('ontology-server/src/main/resources/static/workspace.js','utf8');const start=source.indexOf('async function openCanvasObjectDraft('),end=source.indexOf('\n}',start)+2;
+function fixture(versions,writable=true){
+ const writes=[],opened=[],ctx={ontologyId:'ontology',selectedType:'type',openingCanvasDrafts:new Set(),inspectorVersions:new Map(),ontologies:[],root:'/api/v1/ontologies',$:()=>({open:false}),selectType:async()=>{},all:async()=>versions,canEditVersion:()=>writable,chooseObjectVersion:items=>items.find(v=>v.status==='PUBLISHED')||items[0],request:async(url,options)=>{writes.push(JSON.parse(options.body));return {version:3,status:'DRAFT'};},openVersionEditor:async(...args)=>opened.push(args),message:msg=>{throw new Error(msg);}};
+ vm.createContext(ctx);vm.runInContext(source.slice(start,end),ctx);return {ctx,writes,opened};
+}
+test('canvas double click reuses an existing draft',async()=>{const f=fixture([{version:1,status:'PUBLISHED'},{version:2,status:'DRAFT'}]);await f.ctx.openCanvasObjectDraft('type');assert.equal(f.writes.length,0);assert.deepEqual(f.opened[0],['ontology','type',2,true]);});
+test('published-only canvas object creates a successor draft before editing',async()=>{const f=fixture([{version:2,status:'PUBLISHED'}]);await Promise.all([f.ctx.openCanvasObjectDraft('type'),f.ctx.openCanvasObjectDraft('type')]);assert.equal(f.writes.length,1);assert.equal(f.writes[0].expectedPublishedVersion,2);assert.deepEqual(f.opened[0],['ontology','type',3,true]);});
+test('readonly canvas double click never creates a draft',async()=>{const f=fixture([{version:2,status:'PUBLISHED'}],false);await f.ctx.openCanvasObjectDraft('type');assert.equal(f.writes.length,0);assert.deepEqual(f.opened[0],['ontology','type',2,false]);});

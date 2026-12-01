@@ -17,4 +17,16 @@ class OntologyApplicationTest {
         assertThat(response.getStatusCode().value()).isEqualTo(200);
         assertThat(response.getBody()).contains("\"status\":\"UP\"");
     }
+
+    @Test
+    void landingPageAndAssetsAreServedWithoutDatabase() {
+        var page = http.getForEntity("/", String.class);
+        assertThat(page.getStatusCode().value()).isEqualTo(200);
+        assertThat(page.getBody()).contains("Cangling Ontology", "id=\"platform\"", "id=\"quickstart\"");
+        for (String asset : new String[]{"/styles.css", "/app.js", "/mark.svg", "/workspace.css", "/workspace.js", "/workspace-router.js", "/canvas-geometry.js", "/vendor/tabulator-6.7.1/tabulator.min.js", "/vendor/tabulator-6.7.1/tabulator.min.css", "/property-defaults.js", "/numeric-constraints.js", "/version-diff.js", "/account.html", "/account.js", "/account.css", "/auth-client.js", "/i18n.js"}) {
+            var response = http.getForEntity(asset, String.class);
+            assertThat(response.getStatusCode().value()).isEqualTo(200);
+            assertThat(response.getBody()).isNotBlank();
+        }
+    }
 }

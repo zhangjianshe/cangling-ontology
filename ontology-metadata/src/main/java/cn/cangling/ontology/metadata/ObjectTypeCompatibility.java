@@ -15,7 +15,7 @@ public final class ObjectTypeCompatibility {
             existing.add(before.apiName());
             var after = next.get(before.apiName());
             if (after == null) reject("Cannot remove property: " + before.apiName());
-            if (before.type() != after.type()) reject("Cannot change property type: " + before.apiName());
+            if (before.type() != after.type() && !(before.type()==PropertyType.STRING && after.type()==PropertyType.TEXT)) reject("Cannot change property type: " + before.apiName());
             if (!before.required() && after.required()) reject("Cannot make property required: " + before.apiName());
         }
         for (var after : proposed) {
