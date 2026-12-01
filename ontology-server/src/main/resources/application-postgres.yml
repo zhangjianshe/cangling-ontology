@@ -1,0 +1,8 @@
+spring:
+  datasource:
+    url: ${ONTOLOGY_DB_URL:jdbc:postgresql://localhost:5432/ontology}
+    username: ${ONTOLOGY_DB_USER:ontology}
+    password: ${ONTOLOGY_DB_PASSWORD}
+  flyway:
+    locations: classpath:db/migration
+    clean-disabled: true

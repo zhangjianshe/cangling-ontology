@@ -1,0 +1,6 @@
+# Skeleton mode: starts without a database; no persistence APIs are provided yet.
+spring:
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+      - org.springframework.boot.autoconfigure.flyway.FlywayAutoConfiguration
